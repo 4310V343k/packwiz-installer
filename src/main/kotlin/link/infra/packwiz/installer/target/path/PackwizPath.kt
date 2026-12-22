@@ -11,6 +11,7 @@ import okio.BufferedSource
 
 abstract class PackwizPath<T: PackwizPath<T>>(path: String? = null) {
 	protected val path: String?
+	internal val relativePath get() = path
 
 	init {
 		if (path != null) {

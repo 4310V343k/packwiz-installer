@@ -10,8 +10,11 @@ data class PackFile(
 	val name: String,
 	val packFormat: PackFormat = PackFormat.DEFAULT,
 	val index: IndexFileLoc,
-	val versions: Map<String, String> = mapOf()
+	val versions: Map<String, String> = mapOf(),
+	val overridesBundle: OverridesBundleInfo? = null
 ) {
+	data class OverridesBundleInfo(val url: String? = null, val sha256: String? = null)
+
 	data class IndexFileLoc(
 		val file: PackwizPath<*>,
 		val hashFormat: HashFormat<*>,
@@ -28,7 +31,7 @@ data class PackFile(
 
 	companion object {
 		fun mapper(base: PackwizPath<*>) = tomlMapper {
-			mapping<PackFile>("pack-format" to "packFormat")
+			mapping<PackFile>("pack-format" to "packFormat", "overrides-bundle" to "overridesBundle")
 			decoder { it: TomlValue.String -> PackFormat(it.value) }
 			encoder { it: PackFormat -> TomlValue.String(it.format) }
 			delegateTransitive<IndexFileLoc>(IndexFileLoc.mapper(base))

@@ -2,6 +2,7 @@ package link.infra.packwiz.installer.metadata
 
 import cc.ekblad.toml.decode
 import cc.ekblad.toml.tomlMapper
+import link.infra.packwiz.installer.OverridesBundle
 import link.infra.packwiz.installer.metadata.hash.Hash
 import link.infra.packwiz.installer.metadata.hash.HashFormat
 import link.infra.packwiz.installer.target.ClientHolder
@@ -9,6 +10,7 @@ import link.infra.packwiz.installer.target.path.PackwizPath
 import link.infra.packwiz.installer.util.delegateTransitive
 import okio.Source
 import okio.buffer
+import java.io.IOException
 
 data class IndexFile(
 	val hashFormat: HashFormat<*>,
@@ -32,18 +34,23 @@ data class IndexFile(
 		}
 
 		@Throws(Exception::class)
-		fun downloadMeta(index: IndexFile, clientHolder: ClientHolder) {
+		internal fun downloadMeta(index: IndexFile, clientHolder: ClientHolder, bundle: OverridesBundle?) {
 			if (!metafile) {
 				return
 			}
 			val fileHash = getHashObj(index)
-			val src = file.source(clientHolder)
-			val fileStream = hashFormat(index).source(src)
-			linkedFile = ModFile.mapper(file).decode<ModFile>(fileStream.buffer().inputStream())
-			if (fileHash != fileStream.hash) {
-				// TODO: propagate details about hash, and show better error!
-				throw Exception("Invalid mod file hash")
+			fun readMetadata(src: Source): ModFile {
+				val fileStream = hashFormat(index).source(src)
+				return fileStream.buffer().use {
+					val mod = ModFile.mapper(file).decode<ModFile>(it.inputStream())
+					if (fileHash != fileStream.hash) {
+						throw IOException("Invalid mod file hash")
+					}
+					mod
+				}
 			}
+
+			linkedFile = bundle?.read(file, ::readMetadata) ?: readMetadata(file.source(clientHolder))
 		}
 
 		@Throws(Exception::class)

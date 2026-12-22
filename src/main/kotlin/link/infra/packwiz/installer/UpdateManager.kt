@@ -182,7 +182,8 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 				manifest,
 				invalidatedUris,
 				invalidateAll,
-				clientHolder
+				clientHolder,
+				pf.overridesBundle?.takeIf { ui.firstInstall && opts.side == Side.CLIENT }
 			)
 		} catch (e1: Exception) {
 			ui.showErrorAndExit("Failed to process index file", e1)
@@ -207,7 +208,7 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		}
 	}
 
-	private fun processIndex(indexUri: PackwizPath<*>, indexHash: Hash<*>, hashFormat: HashFormat<*>, manifest: ManifestFile, invalidatedFiles: List<PackwizFilePath>, invalidateAll: Boolean, clientHolder: ClientHolder) {
+	private fun processIndex(indexUri: PackwizPath<*>, indexHash: Hash<*>, hashFormat: HashFormat<*>, manifest: ManifestFile, invalidatedFiles: List<PackwizFilePath>, invalidateAll: Boolean, clientHolder: ClientHolder, bundleInfo: PackFile.OverridesBundleInfo?) {
 		if (!invalidateAll) {
 			if (manifest.indexFileHash == indexHash && invalidatedFiles.isEmpty()) {
 				ui.submitProgress(InstallProgress("Modpack files are already up to date!", 1, 1))
@@ -233,7 +234,9 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 		}
 
 		val indexFile = try {
-			IndexFile.mapper(indexUri).decode<IndexFile>(indexFileSource.buffer().inputStream())
+			indexFileSource.buffer().use {
+				IndexFile.mapper(indexUri).decode<IndexFile>(it.inputStream())
+			}
 		} catch (e: IllegalStateException) {
 			ui.showErrorAndExit("Failed to parse index file", e)
 		}
@@ -298,17 +301,38 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 			return
 		}
 
+		val bundle = bundleInfo?.let {
+			ui.submitProgress(InstallProgress("Downloading overrides ZIP..."))
+			OverridesBundle.open(it, clientHolder)
+		}
+		bundle.use {
+			if (ui.cancelButtonPressed) {
+				showCancellationDialog()
+				return
+			}
+			installTasks(tasks, manifest, clientHolder, it)
+		}
+	}
+
+	private fun installTasks(tasks: MutableList<DownloadTask>, manifest: ManifestFile, clientHolder: ClientHolder, bundle: OverridesBundle?) {
 		val metaCounter = java.util.concurrent.atomic.AtomicInteger(0)
 		val totalTasks = tasks.size
 		ui.submitProgress(InstallProgress("[0/$totalTasks] Downloading metadata...", 0, totalTasks))
 
-		// Let's hope downloadMetadata is a pure function!!!
-		tasks.parallelStream().forEach { f ->
-			f.downloadMetadata(clientHolder)
-			val current = metaCounter.incrementAndGet()
-			if (current % 50 == 0 || current == totalTasks) {
-				ui.submitProgress(InstallProgress("[$current/$totalTasks] Downloading metadata (${f.name})...", current, totalTasks))
+		Log.timed("Reading indexed metadata") {
+			tasks.parallelStream().forEach { f ->
+				if (ui.cancelButtonPressed) return@forEach
+				f.downloadMetadata(clientHolder, bundle)
+				val current = metaCounter.incrementAndGet()
+				if (current % 50 == 0 || current == totalTasks) {
+					ui.submitProgress(InstallProgress("[$current/$totalTasks] Downloading metadata (${f.name})...", current, totalTasks))
+				}
 			}
+		}
+
+		if (ui.cancelButtonPressed) {
+			showCancellationDialog()
+			return
 		}
 
 		val failedTaskDetails = tasks.asSequence().map(DownloadTask::exceptionDetails).filterNotNull().toList()
@@ -325,11 +349,6 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 					return
 				}
 			}
-		}
-
-		if (ui.cancelButtonPressed) {
-			showCancellationDialog()
-			return
 		}
 
 		// TODO: task failed function?
@@ -352,7 +371,7 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 			// new ArrayList is required so it's an IOptionDetails rather than a DownloadTask list
 			if (ui.showOptions(ArrayList(optionTasks))) {
 				cancelled = true
-				handleCancellation()
+				return
 			}
 		}
 		// TODO: keep this enabled? then apply changes after download process?
@@ -366,65 +385,10 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 			}
 		}
 
-		// TODO: different thread pool type?
-		val threadPool = Executors.newFixedThreadPool(32)
-		val completionService: CompletionService<DownloadTask> = ExecutorCompletionService(threadPool)
-		tasks.forEach { t ->
-			completionService.submit {
-				t.download(opts.packFolder, clientHolder)
-				t
-			}
+		Log.timed("Downloading files and JARs") {
+			downloadFiles(tasks, manifest, clientHolder, bundle)
 		}
-		for (i in tasks.indices) {
-			val task: DownloadTask = try {
-				completionService.take().get()
-			} catch (e: InterruptedException) {
-				ui.showErrorAndExit("Interrupted when consuming download tasks", e)
-			} catch (e: ExecutionException) {
-				ui.showErrorAndExit("Failed to execute download task", e)
-			}
-			// Update manifest - If there were no errors cachedFile has already been modified in place (good old pass by reference)
-			task.cachedFile?.let { file ->
-				if (task.failed()) {
-					val oldFile = file.revert
-					if (oldFile != null) {
-						manifest.cachedFiles.putIfAbsent(task.metadata.file.rebase(opts.packFolder), oldFile)
-					} else { null }
-				} else {
-					manifest.cachedFiles.putIfAbsent(task.metadata.file.rebase(opts.packFolder), file)
-				}
-			}
-
-			val exDetails = task.exceptionDetails
-			val counter = "[${i + 1}/${tasks.size}]"
-			val progress = if (exDetails != null) {
-				"$counter Failed to download ${exDetails.name}: ${exDetails.exception.message}"
-			} else {
-				when (task.completionStatus) {
-					DownloadTask.CompletionStatus.INCOMPLETE -> "$counter ${task.name} pending (you should never see this...)"
-					DownloadTask.CompletionStatus.DOWNLOADED -> "$counter Downloaded ${task.name}"
-					DownloadTask.CompletionStatus.ALREADY_EXISTS_CACHED -> "$counter ${task.name} already exists (cached)"
-					DownloadTask.CompletionStatus.ALREADY_EXISTS_VALIDATED -> "$counter ${task.name} already exists (validated)"
-					DownloadTask.CompletionStatus.SKIPPED_DISABLED -> "$counter Skipped ${task.name} (disabled)"
-					DownloadTask.CompletionStatus.SKIPPED_WRONG_SIDE -> "$counter Skipped ${task.name} (wrong side)"
-					DownloadTask.CompletionStatus.DELETED_DISABLED -> "$counter Deleted ${task.name} (disabled)"
-					DownloadTask.CompletionStatus.DELETED_WRONG_SIDE -> "$counter Deleted ${task.name} (wrong side)"
-				}
-			}
-			ui.submitProgress(InstallProgress(progress, i + 1, tasks.size))
-
-
-			if (ui.cancelButtonPressed) { // Stop all tasks, don't launch the game (it's in an invalid state!)
-				// TODO: close client holder in more places?
-				clientHolder.close()
-				threadPool.shutdown()
-				cancelled = true
-				return
-			}
-		}
-
-		// Shut down the thread pool when the update is done
-		threadPool.shutdown()
+		if (cancelled) return
 
 		val failedTasks2ElectricBoogaloo = tasks.asSequence().map(DownloadTask::exceptionDetails).filterNotNull().toList()
 		if (failedTasks2ElectricBoogaloo.isNotEmpty()) {
@@ -434,6 +398,66 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 				ExceptionListResult.CANCEL -> cancelled = true
 				ExceptionListResult.IGNORE -> cancelledStartGame = true
 			}
+		}
+	}
+
+	private fun downloadFiles(tasks: List<DownloadTask>, manifest: ManifestFile, clientHolder: ClientHolder, bundle: OverridesBundle?) {
+		val threadPool = Executors.newFixedThreadPool(32)
+		try {
+			val completionService: CompletionService<DownloadTask> = ExecutorCompletionService(threadPool)
+			tasks.forEach { t ->
+				completionService.submit {
+					if (!ui.cancelButtonPressed) {
+						t.download(opts.packFolder, clientHolder, bundle)
+					}
+					t
+				}
+			}
+			for (i in tasks.indices) {
+				val task: DownloadTask = try {
+					completionService.take().get()
+				} catch (e: InterruptedException) {
+					throw IOException("Interrupted when consuming download tasks", e)
+				} catch (e: ExecutionException) {
+					throw IOException("Failed to execute download task", e)
+				}
+				// Update manifest - If there were no errors cachedFile has already been modified in place (good old pass by reference)
+				task.cachedFile?.let { file ->
+					if (task.failed()) {
+						val oldFile = file.revert
+						if (oldFile != null) {
+							manifest.cachedFiles.putIfAbsent(task.metadata.file.rebase(opts.packFolder), oldFile)
+						} else { null }
+					} else {
+						manifest.cachedFiles.putIfAbsent(task.metadata.file.rebase(opts.packFolder), file)
+					}
+				}
+
+				val exDetails = task.exceptionDetails
+				val counter = "[${i + 1}/${tasks.size}]"
+				val progress = if (exDetails != null) {
+					"$counter Failed to download ${exDetails.name}: ${exDetails.exception.message}"
+				} else {
+					when (task.completionStatus) {
+						DownloadTask.CompletionStatus.INCOMPLETE -> "$counter ${task.name} pending (you should never see this...)"
+						DownloadTask.CompletionStatus.DOWNLOADED -> "$counter Downloaded ${task.name}"
+						DownloadTask.CompletionStatus.ALREADY_EXISTS_CACHED -> "$counter ${task.name} already exists (cached)"
+						DownloadTask.CompletionStatus.ALREADY_EXISTS_VALIDATED -> "$counter ${task.name} already exists (validated)"
+						DownloadTask.CompletionStatus.SKIPPED_DISABLED -> "$counter Skipped ${task.name} (disabled)"
+						DownloadTask.CompletionStatus.SKIPPED_WRONG_SIDE -> "$counter Skipped ${task.name} (wrong side)"
+						DownloadTask.CompletionStatus.DELETED_DISABLED -> "$counter Deleted ${task.name} (disabled)"
+						DownloadTask.CompletionStatus.DELETED_WRONG_SIDE -> "$counter Deleted ${task.name} (wrong side)"
+					}
+				}
+				ui.submitProgress(InstallProgress(progress, i + 1, tasks.size))
+
+				if (ui.cancelButtonPressed) { // Stop all tasks, don't launch the game (it's in an invalid state!)
+					cancelled = true
+					return
+				}
+			}
+		} finally {
+			threadPool.shutdownNow()
 		}
 	}
 
@@ -459,7 +483,9 @@ class UpdateManager internal constructor(private val opts: Options, val ui: IUse
 			.filter { it.linkedFile!!.download.mode == DownloadMode.CURSEFORGE }.toList()
 		if (cfFiles.isNotEmpty()) {
 			ui.submitProgress(InstallProgress("Resolving CurseForge metadata..."))
-			val resolveFailures = resolveCfMetadata(cfFiles, opts.packFolder, clientHolder)
+			val resolveFailures = Log.timed("Resolving CurseForge metadata") {
+				resolveCfMetadata(cfFiles, opts.packFolder, clientHolder)
+			}
 			if (resolveFailures.isNotEmpty()) {
 				errorsOccurred = true
 				return when (ui.showExceptions(resolveFailures, cfFiles.size, true)) {

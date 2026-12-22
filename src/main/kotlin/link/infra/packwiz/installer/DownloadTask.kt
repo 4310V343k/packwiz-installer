@@ -13,6 +13,7 @@ import link.infra.packwiz.installer.ui.data.IOptionDetails
 import link.infra.packwiz.installer.util.Log
 import okio.Buffer
 import okio.HashingSink
+import okio.Source
 import okio.blackholeSink
 import okio.buffer
 import java.io.IOException
@@ -101,13 +102,13 @@ internal class DownloadTask private constructor(val metadata: IndexFile.File, va
 		}
 	}
 
-	fun downloadMetadata(clientHolder: ClientHolder) {
+	fun downloadMetadata(clientHolder: ClientHolder, bundle: OverridesBundle?) {
 		if (err != null) return
 
 		if (metadataRequired) {
 			try {
 				// Retrieve the linked metadata file
-				metadata.downloadMeta(index, clientHolder)
+				metadata.downloadMeta(index, clientHolder, bundle)
 			} catch (e: Exception) {
 				err = e
 				return
@@ -189,7 +190,7 @@ internal class DownloadTask private constructor(val metadata: IndexFile.File, va
 		}
 	}
 
-	fun download(packFolder: PackwizFilePath, clientHolder: ClientHolder) {
+	fun download(packFolder: PackwizFilePath, clientHolder: ClientHolder, bundle: OverridesBundle?) {
 		if (err != null) return
 
 		// Exclude wrong-side and optional false files
@@ -241,40 +242,33 @@ internal class DownloadTask private constructor(val metadata: IndexFile.File, va
 				fileHashFormat = metadata.hashFormat(index)
 			}
 
-			val src = metadata.getSource(clientHolder)
-			val fileSource = fileHashFormat.source(src)
-			val data = Buffer()
-
-			// Read all the data into a buffer (very inefficient for large files! but allows rollback if hash check fails)
-			// TODO: should we instead rename the existing file, then stream straight to the file and rollback from the renamed file?
-			fileSource.buffer().use {
-				it.readAll(data)
-			}
-
-			if (hash == fileSource.hash) {
-				// isDirectory follows symlinks, but createDirectories doesn't
-				try {
-					Files.createDirectories(destPath.parent.nioPath)
-				} catch (e: java.nio.file.FileAlreadyExistsException) {
-					if (!Files.isDirectory(destPath.parent.nioPath)) {
-						throw e
-					}
+			fun readVerified(src: Source): Buffer {
+				val fileSource = fileHashFormat.source(src)
+				val data = Buffer()
+				// Buffer until the hash is verified before replacing the destination.
+				fileSource.buffer().use { it.readAll(data) }
+				if (hash != fileSource.hash) {
+					val sha256 = HashingSink.sha256(blackholeSink())
+					data.readAll(sha256)
+					throw IOException("Invalid hash for ${metadata.destURI}: calculated ${fileSource.hash}, expected $hash (SHA-256 ${sha256.hash})")
 				}
-				Files.copy(data.inputStream(), destPath.nioPath, StandardCopyOption.REPLACE_EXISTING)
-				data.clear()
-			} else {
-				// TODO: move println to something visible in the error window
-				println("Invalid hash for " + metadata.destURI.toString())
-				println("Calculated: " + fileSource.hash)
-				println("Expected:   $hash")
-				// Attempt to get the SHA256 hash
-				val sha256 = HashingSink.sha256(blackholeSink())
-				data.readAll(sha256)
-				println("SHA256 hash value: " + sha256.hash)
-				err = Exception("Hash invalid!")
-				data.clear()
-				return
+				return data
 			}
+
+			val bundledData = if (metadata.metafile) null else bundle?.read(metadata.file, ::readVerified)
+			if (Thread.currentThread().isInterrupted) return
+			val data = bundledData ?: readVerified(metadata.getSource(clientHolder))
+			if (Thread.currentThread().isInterrupted) return
+			// isDirectory follows symlinks, but createDirectories doesn't
+			try {
+				Files.createDirectories(destPath.parent.nioPath)
+			} catch (e: java.nio.file.FileAlreadyExistsException) {
+				if (!Files.isDirectory(destPath.parent.nioPath)) {
+					throw e
+				}
+			}
+			Files.copy(data.inputStream(), destPath.nioPath, StandardCopyOption.REPLACE_EXISTING)
+			data.clear()
 			cachedFile?.cachedLocation?.let {
 				if (destPath != it) {
 					// Delete old file if location changes
